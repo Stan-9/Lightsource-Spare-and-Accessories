@@ -34,6 +34,7 @@ const ReceivingView = ({
         id: line.id,
         purchaseLineId: line.id,
         productId: line.productId || null,
+        pendingProduct: line.pendingProduct || null,
         productName: product?.name || line.pendingProduct?.name || 'Product',
         unitCostKES: Number(line.unitCostKES || line.unitCost || 0),
         qtyExpected: outstanding,

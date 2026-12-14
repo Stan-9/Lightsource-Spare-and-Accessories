@@ -535,6 +535,7 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
 
       const productSnapshots = new Map();
       const purchaseLineSnapshots = new Map();
+      const runningInventory = new Map();
 
       // Firestore requires every transaction read before every transaction write.
       for (const line of receiptLinesData) {
@@ -574,28 +575,62 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
         let stockBefore = 0;
         let costBefore = 0;
         let costAfter = allocInfo.landedUnitCostKES;
+        let receiptProductId = line.productId || null;
 
-        // If line is linked to an existing product, update stock and weighted average cost
+        // NEW purchase lines become hidden inventory products awaiting selling-price setup.
+        if (!receiptProductId && line.pendingProduct?.name && qtyGood > 0) {
+          const productRef = doc(productsColl);
+          receiptProductId = productRef.id;
+          stockBefore = 0;
+          costBefore = 0;
+          costAfter = allocInfo.landedUnitCostKES;
+
+          transaction.set(productRef, {
+            name: line.pendingProduct.name.trim(),
+            category: line.pendingProduct.category || 'General',
+            brand: line.pendingProduct.brand || '',
+            price: 0,
+            buyingPrice: costAfter,
+            minSellPrice: 0,
+            stock: qtyGood,
+            isVisible: false,
+            imageUrl: '',
+            createdAt: serverTimestamp(),
+          });
+
+          const movementRef = doc(stockMovementsColl, `${receiptId}_${lineId}`);
+          transaction.set(movementRef, {
+            productId: receiptProductId,
+            changeQuantity: qtyGood,
+            stockBefore,
+            stockAfter: qtyGood,
+            type: 'purchase_receipt',
+            referenceId: receiptId,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        // Existing lines update stock and weighted average cost.
         if (line.productId) {
           const productRef = doc(db, 'products', line.productId);
           const productDoc = productSnapshots.get(line.productId);
 
           if (productDoc?.exists()) {
             const pData = productDoc.data();
-            stockBefore = Number(pData.stock || 0);
-            costBefore = Number(pData.buyingPrice || 0);
+            const running = runningInventory.get(line.productId);
+            stockBefore = running?.stock ?? Number(pData.stock || 0);
+            costBefore = running?.cost ?? Number(pData.buyingPrice || 0);
 
             if (qtyGood > 0) {
               const newStock = stockBefore + qtyGood;
               costAfter = computeWeightedAverageCost(stockBefore, costBefore, qtyGood, allocInfo.landedUnitCostKES);
+              runningInventory.set(line.productId, { stock: newStock, cost: costAfter });
 
-              // Update product stock and weighted average cost
               transaction.update(productRef, {
                 stock: newStock,
                 buyingPrice: costAfter,
               });
 
-              // Write deterministic Stock Movement log (R3 Idempotency safeguard)
               const movementRef = doc(stockMovementsColl, `${receiptId}_${lineId}`);
               transaction.set(movementRef, {
                 productId: line.productId,
@@ -627,7 +662,7 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
         transaction.set(receiptLineRef, {
           receiptId,
           purchaseLineId: line.purchaseLineId || null,
-          productId: line.productId || null,
+          productId: receiptProductId,
           pendingProduct: line.pendingProduct || null,
           qtyExpected: Number(line.qtyExpected || 0),
           qtyGood,

@@ -528,12 +528,30 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
       freightBasis
     );
 
-    // Phase 2: Transaction Writes
+    // Phase 2: Transaction Reads
     await runTransaction(db, async (transaction) => {
       const receiptRef = doc(receiptsColl);
       const receiptId  = receiptRef.id;
 
-      // Create Receipt Document
+      const productSnapshots = new Map();
+      const purchaseLineSnapshots = new Map();
+
+      // Firestore requires every transaction read before every transaction write.
+      for (const line of receiptLinesData) {
+        if (line.productId && !productSnapshots.has(line.productId)) {
+          const productRef = doc(db, 'products', line.productId);
+          const productDoc = await transaction.get(productRef);
+          productSnapshots.set(line.productId, productDoc);
+        }
+
+        if (line.purchaseLineId && !purchaseLineSnapshots.has(line.purchaseLineId)) {
+          const pLineRef = doc(db, 'purchaseLines', line.purchaseLineId);
+          const pLineDoc = await transaction.get(pLineRef);
+          purchaseLineSnapshots.set(line.purchaseLineId, pLineDoc);
+        }
+      }
+
+      // Phase 3: Transaction Writes
       transaction.set(receiptRef, {
         shipmentId: receiptData.shipmentId || null,
         receivedDate: receiptData.receivedDate || new Date().toISOString().slice(0, 10),
@@ -560,9 +578,9 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
         // If line is linked to an existing product, update stock and weighted average cost
         if (line.productId) {
           const productRef = doc(db, 'products', line.productId);
-          const productDoc = await transaction.get(productRef);
+          const productDoc = productSnapshots.get(line.productId);
 
-          if (productDoc.exists()) {
+          if (productDoc?.exists()) {
             const pData = productDoc.data();
             stockBefore = Number(pData.stock || 0);
             costBefore = Number(pData.buyingPrice || 0);
@@ -595,8 +613,8 @@ export const postReceipt = async (receiptData, receiptLinesData) => {
         // Update purchaseLine qtyReceived if linked
         if (line.purchaseLineId) {
           const pLineRef = doc(db, 'purchaseLines', line.purchaseLineId);
-          const pLineDoc = await transaction.get(pLineRef);
-          if (pLineDoc.exists()) {
+          const pLineDoc = purchaseLineSnapshots.get(line.purchaseLineId);
+          if (pLineDoc?.exists()) {
             const currentRec = Number(pLineDoc.data().qtyReceived || 0);
             transaction.update(pLineRef, {
               qtyReceived: currentRec + qtyGood,
